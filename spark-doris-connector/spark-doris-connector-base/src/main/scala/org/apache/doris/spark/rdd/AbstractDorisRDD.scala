@@ -38,8 +38,9 @@ protected[spark] abstract class AbstractDorisRDD[T: ClassTag](
   }
 
   override def getPreferredLocations(split: Partition): Seq[String] = {
-    val dorisSplit = split.asInstanceOf[DorisPartition]
-    Seq(dorisSplit.dorisPartition.getBackend.hostRpcPortString())
+//    val dorisSplit = split.asInstanceOf[DorisPartition]
+//    Seq(dorisSplit.dorisPartition.getBackend.hostRpcPortString())
+    Seq.empty
   }
 
   override def checkpoint(): Unit = {
@@ -53,7 +54,31 @@ protected[spark] abstract class AbstractDorisRDD[T: ClassTag](
 
   @transient private[spark] lazy val dateTimeJava8ApiEnabled = sc.getConf.get("spark.sql.datetime.java8API.enabled", "false").toBoolean
 
-  @transient private[spark] lazy val dorisPartitions = ReaderPartitionGenerator.generatePartitions(dorisCfg, dateTimeJava8ApiEnabled)
+  @transient private[spark] lazy val dorisPartitions = {
+    val partitions = ReaderPartitionGenerator.generatePartitions(dorisCfg, dateTimeJava8ApiEnabled)
+    val groupedByBe = scala.collection.mutable.LinkedHashMap.empty[String, scala.collection.mutable.Queue[DorisReaderPartition]]
+
+    partitions.foreach { partition =>
+      val beAddress = partition.getBackend.hostRpcPortString()
+      val queue = groupedByBe.getOrElseUpdate(beAddress, scala.collection.mutable.Queue.empty[DorisReaderPartition])
+      queue.enqueue(partition)
+    }
+
+    val reordered = scala.collection.mutable.ArrayBuffer.empty[DorisReaderPartition]
+    var hasRemaining = true
+    while (hasRemaining) {
+      hasRemaining = false
+      groupedByBe.keys.foreach { beAddress =>
+        val queue = groupedByBe(beAddress)
+        if (queue.nonEmpty) {
+          reordered += queue.dequeue()
+          hasRemaining = true
+        }
+      }
+    }
+
+    reordered
+  }
 }
 
 private[spark] class DorisPartition(rddId: Int, idx: Int, val dorisPartition: DorisReaderPartition)
