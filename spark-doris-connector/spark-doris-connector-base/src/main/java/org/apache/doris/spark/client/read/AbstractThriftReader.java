@@ -57,7 +57,8 @@ public abstract class AbstractThriftReader extends DorisReader {
     protected final DorisFrontendClient frontend;
     private final DorisBackendThriftClient backend;
 
-    private int offset = 0;
+    // Must be long: a single scanner may read more than 2^31 rows, and BE validates offset as i64.
+    private long offset = 0L;
 
     private final AtomicBoolean endOfStream = new AtomicBoolean(false);
     private final boolean isAsync;
