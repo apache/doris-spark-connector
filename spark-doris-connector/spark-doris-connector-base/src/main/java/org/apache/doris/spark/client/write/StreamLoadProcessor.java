@@ -66,17 +66,25 @@ public class StreamLoadProcessor extends AbstractStreamLoadProcessor<InternalRow
     @Override
     public byte[] toArrowFormat(List<InternalRow> rowArray) throws IOException {
         Schema arrowSchema = DorisArrowUtils.toArrowSchema(schema, "UTC");
-        VectorSchemaRoot root = VectorSchemaRoot.create(arrowSchema, new RootAllocator(Integer.MAX_VALUE));
-        DorisArrowWriter arrowWriter = DorisArrowWriter.create(root);
-        for (InternalRow row : rowArray) {
-            arrowWriter.write(row);
+        try (RootAllocator allocator = createArrowAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(arrowSchema, allocator);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ArrowStreamWriter writer =
+                        new ArrowStreamWriter(
+                                root, new DictionaryProvider.MapDictionaryProvider(), out)) {
+            DorisArrowWriter arrowWriter = DorisArrowWriter.create(root);
+            for (InternalRow row : rowArray) {
+                arrowWriter.write(row);
+            }
+            arrowWriter.finish();
+            writer.writeBatch();
+            writer.end();
+            return out.toByteArray();
         }
-        arrowWriter.finish();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        ArrowStreamWriter writer = new ArrowStreamWriter(root, new DictionaryProvider.MapDictionaryProvider(), out);
-        writer.writeBatch();
-        writer.end();
-        return out.toByteArray();
+    }
+
+    RootAllocator createArrowAllocator() {
+        return new RootAllocator(Integer.MAX_VALUE);
     }
 
     @Override
