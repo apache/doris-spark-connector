@@ -112,7 +112,7 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
         this.isTwoPhaseCommitEnabled = config.getValue(DorisOptions.DORIS_SINK_ENABLE_2PC);
         this.format = DataFormat.valueOf(properties.getOrDefault("format", "csv").toUpperCase());
         // enable gzip compression by default for non-arrow formats
-        if (!DataFormat.ARROW.equals(format)) {
+        if (!DataFormat.ARROW.equals(format) && !properties.containsKey("compress_type")) {
             properties.putIfAbsent("compress_type", "gz");
         }
         this.isGzipCompressionEnabled = "gz".equals(properties.get("compress_type"));
