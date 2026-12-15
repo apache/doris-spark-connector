@@ -20,6 +20,7 @@ package org.apache.doris.spark.client;
 import org.apache.doris.spark.client.entity.Backend;
 import org.apache.doris.spark.util.LoadBalanceList;
 import org.apache.doris.spark.util.HttpUtil;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.slf4j.Logger;
@@ -34,6 +35,8 @@ public class DorisBackendHttpClient implements Serializable {
 
     private static final Logger log = LoggerFactory.getLogger(DorisBackendHttpClient.class);
 
+    private static final int CONNECT_TIMEOUT_MS = 60 * 1000;
+
     private final LoadBalanceList<Backend> backends;
 
     private transient CloseableHttpClient httpClient;
@@ -44,7 +47,12 @@ public class DorisBackendHttpClient implements Serializable {
 
     public <T> T executeReq(BiFunction<Backend, CloseableHttpClient, T> reqFunc) throws Exception {
         if (httpClient == null) {
-            httpClient = HttpClients.createDefault();
+            httpClient = HttpClients.custom()
+                    .setDefaultRequestConfig(RequestConfig.custom()
+                            .setConnectTimeout(CONNECT_TIMEOUT_MS)
+                            .setConnectionRequestTimeout(CONNECT_TIMEOUT_MS)
+                            .build())
+                    .build();
         }
         Exception ex = null;
         for (Backend backend : backends) {

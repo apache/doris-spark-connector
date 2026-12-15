@@ -56,9 +56,11 @@ import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -71,6 +73,9 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
     protected static final JsonMapper MAPPER =
             JsonMapper.builder().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false).build();
     private static final int arrowBufferSize = 1000;
+    // upper bound for waiting on an in-flight stream load request, so that a stuck
+    // request can never block the executor task forever
+    private static final long REQUEST_TIMEOUT_SECONDS = 300;
     protected final Logger logger = LoggerFactory.getLogger(this.getClass().getName().replaceAll("\\$", ""));
     protected final DorisConfig config;
     private final DorisFrontendClient frontend;
@@ -138,6 +143,14 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     public void load(R row) throws Exception {
         if (createNewBatch) {
+            // an in-flight request left by a failed batch must be terminated first,
+            // otherwise the single stream-load-worker would never get to the new request
+            finishPendingBatch();
+        }
+        // serialize before starting a new batch: a serialization failure must not create
+        // a new stream load request (and its pipe) that nobody will ever write to
+        byte[] data = toFormat(row, format);
+        if (createNewBatch) {
             createNewBatch = false;
             if (autoRedirect) {
                 requestFuture = frontend.requestFrontends((frontEnd, httpClient) ->
@@ -152,15 +165,18 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
         } else if (lineDelimiter != null) {
             writeTo(lineDelimiter);
         }
-        writeTo(toFormat(row, format));
+        writeTo(data);
         currentBatchCount++;
     }
 
     @Override
     public String stop() throws Exception {
-        if (requestFuture != null) {
-            createNewBatch = true;
-            isFirstRecordOfBatch = true;
+        if (requestFuture == null) {
+            return null;
+        }
+        createNewBatch = true;
+        isFirstRecordOfBatch = true;
+        try {
             // arrow format need to send all buffer data before stop
             if (!recordBuffer.isEmpty() && DataFormat.ARROW.equals(format)) {
                 List<R> rs = new LinkedList<>(recordBuffer);
@@ -172,7 +188,7 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
             StreamLoadResponse response;
             try {
-                response = requestFuture.get();
+                response = requestFuture.get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (response == null) {
                     throw new StreamLoadException("response is null");
                 }
@@ -183,8 +199,10 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
                 throw new StreamLoadException("stream load stop failed", e);
             }
             return isTwoPhaseCommitEnabled ? String.valueOf(response.getTxnId()) : null;
+        } finally {
+            // cancel a still running request and release the pipe on every exit path
+            finishPendingBatch();
         }
-        return null;
     }
 
     private void execCommitReq(String host, int port, String msg, CloseableHttpClient httpClient) {
@@ -434,10 +452,49 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
     }
 
     @Override
-    public void close() throws IOException {
+    public void abortBatch() {
+        finishPendingBatch();
+    }
+
+    /**
+     * Terminate the stream load request of the current batch and release its pipe.
+     * It must be called before a new batch is started: the worker executor is single threaded,
+     * so a request left behind would block all following requests forever.
+     */
+    private void finishPendingBatch() {
+        PipedOutputStream pendingOutput = output;
+        Future<StreamLoadResponse> pendingFuture = requestFuture;
+        output = null;
+        requestFuture = null;
         createNewBatch = true;
         isFirstRecordOfBatch = true;
+        if (pendingFuture != null && !pendingFuture.isDone()) {
+            // cancel first, so that closing the pipe cannot make Doris commit a partial batch
+            pendingFuture.cancel(true);
+            try {
+                pendingFuture.get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (CancellationException e) {
+                // expected: the request was just cancelled above
+            } catch (Exception e) {
+                logger.warn("stream load request did not terminate before the next batch", e);
+            }
+            // the worker interrupts the task thread on failure, do not leak the flag into a retry
+            Thread.interrupted();
+        }
+        if (pendingOutput != null) {
+            try {
+                pendingOutput.close();
+            } catch (IOException e) {
+                logger.warn("failed to close stream load pipe", e);
+            }
+        }
+        recordBuffer.clear();
         unexpectedException = null;
+    }
+
+    @Override
+    public void close() throws IOException {
+        finishPendingBatch();
         frontend.close();
         if (backendHttpClient != null) {
             backendHttpClient.close();
@@ -445,6 +502,7 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
         if (executor != null && !executor.isShutdown()) {
             executor.shutdown();
         }
+        executor = null;
     }
 
     private List<Backend> getBackends() throws Exception {
@@ -462,6 +520,8 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     protected abstract R copy(R row);
 
+    // single threaded on purpose: finishPendingBatch() guarantees that at most one stream load
+    // request is in flight, so a new request can never be queued behind a stuck one
     private synchronized ExecutorService getExecutors() {
         if (executor == null) {
             executor = Executors.newSingleThreadExecutor(runnable -> {

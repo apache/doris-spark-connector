@@ -40,6 +40,14 @@ public abstract class DorisWriter<R> implements Serializable {
 
     public abstract String stop() throws Exception;
 
+    /**
+     * Terminate the batch currently in progress so that a new batch can be started safely.
+     * Implementations that hold resources for the current batch must override this method.
+     */
+    public void abortBatch() throws Exception {
+        // no-op by default
+    }
+
     public abstract void close() throws IOException;
 
     public boolean endOfBatch() {

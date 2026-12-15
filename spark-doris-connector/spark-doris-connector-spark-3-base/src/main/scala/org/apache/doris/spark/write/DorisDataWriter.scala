@@ -109,8 +109,10 @@ class DorisDataWriter(config: DorisConfig, schema: StructType, partitionId: Int,
       }
       writer.load(record)
     } {
-      // batch write failed, set retry flag and reset batch count
+      // batch write failed, terminate the in-flight batch before retrying,
+      // otherwise the retry would start a second stream load while the first one is still running
       isRetrying = true
+      writer.abortBatch()
       writer.resetBatchCount()
     } match {
       case Success(_) => if (retries > 0) recordBuffer += record

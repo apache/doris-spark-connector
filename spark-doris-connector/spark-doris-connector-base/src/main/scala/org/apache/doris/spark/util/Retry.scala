@@ -36,7 +36,9 @@ object Retry {
       case Success(result) =>
         Success(result)
       case Failure(exception: T) if retryTimes > 0 =>
-        logger.warn("Execution failed caused by: {}", exception.getMessage)
+        // use the (String, Throwable) overload so that slf4j prints the full stack trace,
+        // including the cause chain (e.g. JsonMappingException -> NullPointerException)
+        logger.warn(s"Execution failed caused by: ${exception.getMessage}", exception)
         logger.warn(s"$retryTimes times retry remaining, the next attempt will be in ${interval.toMillis} ms")
         LockSupport.parkNanos(interval.toNanos)
         h

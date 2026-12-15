@@ -19,6 +19,7 @@ package org.apache.doris.spark.util
 
 import org.apache.doris.spark.config.{DorisConfig, DorisOptions}
 import org.apache.http.HttpHeaders
+import org.apache.http.client.config.RequestConfig
 import org.apache.http.client.methods.HttpRequestBase
 import org.apache.http.config.ConnectionConfig
 import org.apache.http.conn.ssl.{SSLConnectionSocketFactory, TrustAllStrategy}
@@ -34,6 +35,8 @@ import scala.util.{Failure, Success, Try}
 
 object HttpUtils {
 
+  private val CONNECT_TIMEOUT_MS = 60 * 1000
+
   def getHttpClient(config: DorisConfig): CloseableHttpClient = {
 
     var connectionConfig = ConnectionConfig.DEFAULT;
@@ -45,6 +48,10 @@ object HttpUtils {
     }
     val builder = HttpClients.custom()
       .setDefaultConnectionConfig(connectionConfig)
+      .setDefaultRequestConfig(RequestConfig.custom()
+        .setConnectTimeout(CONNECT_TIMEOUT_MS)
+        .setConnectionRequestTimeout(CONNECT_TIMEOUT_MS)
+        .build())
       .setRequestExecutor(new HttpRequestExecutor(60000))
       .setRedirectStrategy(new DefaultRedirectStrategy {
         override def isRedirectable(method: String): Boolean = true
