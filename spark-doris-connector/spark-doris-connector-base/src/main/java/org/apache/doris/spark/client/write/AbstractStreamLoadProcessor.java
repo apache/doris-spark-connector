@@ -49,18 +49,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -73,9 +72,8 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
     protected static final JsonMapper MAPPER =
             JsonMapper.builder().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false).build();
     private static final int arrowBufferSize = 1000;
-    // upper bound for waiting on an in-flight stream load request, so that a stuck
-    // request can never block the executor task forever
-    private static final long REQUEST_TIMEOUT_SECONDS = 300;
+    private static final int ABORT_TIMEOUT_MS = 10_000;
+    private static final AtomicInteger WORKER_ID = new AtomicInteger();
     protected final Logger logger = LoggerFactory.getLogger(this.getClass().getName().replaceAll("\\$", ""));
     protected final DorisConfig config;
     private final DorisFrontendClient frontend;
@@ -91,15 +89,17 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
     private final boolean isPassThrough;
     private final List<R> recordBuffer = new LinkedList<>();
     private final int pipeSize;
-    protected String columnSeparator;
-    private byte[] lineDelimiter;
-    private String groupCommit;
-    private PipedOutputStream output;
+    private final int requestTimeoutMs;
+    protected final String columnSeparator;
+    private final byte[] lineDelimiter;
+    private final boolean groupCommitEnabled;
     private transient ExecutorService executor;
-
-    private Future<StreamLoadResponse> requestFuture = null;
-    private volatile String currentLabel;
-    private Exception unexpectedException = null;
+    private transient PendingBatch pending;
+    // A label belongs to the logical batch, not to an individual HTTP attempt.
+    private String currentLabel;
+    private boolean unconfirmedUpload;
+    private IOException terminalFailure;
+    private boolean closed;
 
     public AbstractStreamLoadProcessor(DorisConfig config) throws Exception {
         super(config.getValue(DorisOptions.DORIS_SINK_BATCH_SIZE));
@@ -116,6 +116,16 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
         // init stream load props
         this.isTwoPhaseCommitEnabled = config.getValue(DorisOptions.DORIS_SINK_ENABLE_2PC);
         this.format = DataFormat.valueOf(properties.getOrDefault("format", "csv").toUpperCase());
+        // load() serializes the first row before constructing any HTTP request.
+        this.columnSeparator = format == DataFormat.CSV
+                ? EscapeHandler.escapeString(properties.getOrDefault("column_separator", "\t")) : null;
+        String delimiter = properties.getOrDefault("line_delimiter", "\n");
+        if (format == DataFormat.CSV) {
+            delimiter = EscapeHandler.escapeString(delimiter);
+        } else if (format == DataFormat.JSON) {
+            properties.put("read_json_by_line", "true");
+        }
+        this.lineDelimiter = format == DataFormat.ARROW ? null : delimiter.getBytes(StandardCharsets.UTF_8);
         // enable gzip compression by default for non-arrow formats
         if (!DataFormat.ARROW.equals(format) && !properties.containsKey("compress_type")) {
             properties.putIfAbsent("compress_type", "gz");
@@ -135,30 +145,38 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
             if (!message.isEmpty()) {
                 throw new IllegalArgumentException(message);
             }
-            groupCommit = properties.get(GROUP_COMMIT).toLowerCase();
         }
+        this.groupCommitEnabled = !"off_mode".equalsIgnoreCase(properties.getOrDefault(GROUP_COMMIT, "off_mode"));
         this.isPassThrough = config.getValue(DorisOptions.DORIS_SINK_STREAMING_PASSTHROUGH);
         this.pipeSize = config.getValue(DorisOptions.DORIS_SINK_NET_BUFFER_SIZE);
+        this.requestTimeoutMs = config.getValue(DorisOptions.DORIS_SINK_REQUEST_TIMEOUT_MS);
+        if (requestTimeoutMs <= 0) {
+            throw new IllegalArgumentException(DorisOptions.DORIS_SINK_REQUEST_TIMEOUT_MS.getName() + " must be positive");
+        }
     }
 
+    @Override
     public void load(R row) throws Exception {
+        checkWritable();
         if (createNewBatch) {
-            // an in-flight request left by a failed batch must be terminated first,
-            // otherwise the single stream-load-worker would never get to the new request
             finishPendingBatch();
         }
         // serialize before starting a new batch: a serialization failure must not create
         // a new stream load request (and its pipe) that nobody will ever write to
         byte[] data = toFormat(row, format);
         if (createNewBatch) {
-            createNewBatch = false;
+            if (!groupCommitEnabled && currentLabel == null) {
+                String label = properties.get("label");
+                currentLabel = label == null || label.trim().isEmpty() ? generateStreamLoadLabel() : label;
+            }
             if (autoRedirect) {
-                requestFuture = frontend.requestFrontends((frontEnd, httpClient) ->
+                pending = frontend.requestFrontends((frontEnd, httpClient) ->
                         buildReqAndExec(frontEnd.getHost(), frontEnd.getHttpPort(), httpClient));
             } else {
-                requestFuture = backendHttpClient.executeReq((backend, httpClient) ->
+                pending = backendHttpClient.executeReq((backend, httpClient) ->
                         buildReqAndExec(backend.getHost(), backend.getHttpPort(), httpClient));
             }
+            createNewBatch = false;
         }
         if (isFirstRecordOfBatch) {
             isFirstRecordOfBatch = false;
@@ -171,11 +189,10 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     @Override
     public String stop() throws Exception {
-        if (requestFuture == null) {
+        checkWritable();
+        if (pending == null) {
             return null;
         }
-        createNewBatch = true;
-        isFirstRecordOfBatch = true;
         try {
             // arrow format need to send all buffer data before stop
             if (!recordBuffer.isEmpty() && DataFormat.ARROW.equals(format)) {
@@ -183,25 +200,53 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
                 recordBuffer.clear();
                 writeTo(toArrowFormat(rs));
             }
-            output.close();
+            StreamLoadPipe body = pending.body;
+            body.finish();
             logger.info("stream load stopped with {}", currentLabel != null ? currentLabel : "group commit");
 
-            StreamLoadResponse response;
+            String txnId = null;
             try {
-                response = requestFuture.get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                if (response == null) {
-                    throw new StreamLoadException("response is null");
+                StreamLoadResponse response = awaitResponse();
+                if (isTwoPhaseCommitEnabled) {
+                    txnId = String.valueOf(response.getTxnId());
                 }
-            } catch (Exception e) {
-                if (unexpectedException != null) {
-                    throw unexpectedException;
+            } catch (IOException lostResponse) {
+                // Stop the worker before checking whether it could have sent the entire body.
+                finishPendingBatch();
+                if (!body.reachedEof() || !confirmUpload(lostResponse)) {
+                    throw lostResponse;
                 }
-                throw new StreamLoadException("stream load stop failed", e);
             }
-            return isTwoPhaseCommitEnabled ? String.valueOf(response.getTxnId()) : null;
+            currentLabel = null;
+            unconfirmedUpload = false;
+            return txnId;
         } finally {
-            // cancel a still running request and release the pipe on every exit path
             finishPendingBatch();
+        }
+    }
+
+    private boolean confirmUpload(IOException lostResponse) throws IOException, InterruptedException {
+        if (groupCommitEnabled) {
+            // There is no client label to deduplicate a replay in group commit mode.
+            terminalFailure = new IOException("Group commit outcome unknown; refusing to replay the batch", lostResponse);
+            throw terminalFailure;
+        }
+        if (isTwoPhaseCommitEnabled) {
+            // The caller needs the actual transaction id to commit or abort a precommit.
+            return false;
+        }
+        unconfirmedUpload = true;
+        try {
+            String state = frontend.getLoadState(database, currentLabel);
+            logger.info("Stream load state for {} after response failure: {}", currentLabel, state);
+            unconfirmedUpload = !"ABORTED".equals(state);
+            return "COMMITTED".equals(state) || "VISIBLE".equals(state);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (Exception stateFailure) {
+            lostResponse.addSuppressed(stateFailure);
+            return false;
         }
     }
 
@@ -343,10 +388,6 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     private void handleStreamLoadProperties(HttpPut httpPut) throws OptionRequiredException {
         addCommonHeaders(httpPut);
-        if (groupCommit == null || groupCommit.equals("off_mode")) {
-            currentLabel = generateStreamLoadLabel();
-            httpPut.setHeader("label", currentLabel);
-        }
         String writeFields = getWriteFields();
         httpPut.setHeader("columns", writeFields);
         if (config.contains(DorisOptions.DORIS_MAX_FILTER_RATIO)) {
@@ -356,23 +397,10 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
             httpPut.setHeader("two_phase_commit", "true");
         }
 
-        switch (format) {
-            case CSV:
-                // Handling hidden delimiters
-                columnSeparator = EscapeHandler.escapeString(properties.getOrDefault("column_separator", "\t"));
-                lineDelimiter = EscapeHandler.escapeString(properties.getOrDefault("line_delimiter", "\n")
-                ).getBytes(StandardCharsets.UTF_8);
-                break;
-            case JSON:
-                lineDelimiter = properties.getOrDefault("line_delimiter", "\n").getBytes(
-                        StandardCharsets.UTF_8);
-                properties.put("read_json_by_line", "true");
-                break;
-            case ARROW:
-                lineDelimiter = null;
-                break;
-        }
         properties.forEach(httpPut::setHeader);
+        if (currentLabel != null) {
+            httpPut.setHeader("label", currentLabel);
+        }
     }
 
     private void handleCommitHeaders(HttpPut httpPut, String transactionId) throws OptionRequiredException {
@@ -390,6 +418,7 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
     private void addCommonHeaders(HttpRequestBase req) throws OptionRequiredException {
         String user = config.getValue(DorisOptions.DORIS_USER);
         String password = config.getValue(DorisOptions.DORIS_PASSWORD);
+        req.setConfig(HttpUtils.streamLoadRequestConfig(requestTimeoutMs));
         HttpUtils.setAuth(req, user, password);
         req.setHeader(HttpHeaders.EXPECT, "100-continue");
         req.setHeader(HttpHeaders.CONTENT_TYPE, "text/plain; charset=UTF-8");
@@ -397,32 +426,24 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     protected abstract String generateStreamLoadLabel() throws OptionRequiredException;
 
-    private Future<StreamLoadResponse> buildReqAndExec(String host, Integer port, CloseableHttpClient client) {
+    private PendingBatch buildReqAndExec(String host, Integer port, CloseableHttpClient client) {
         HttpPut httpPut = new HttpPut(URLs.streamLoad(host, port, database, table, isHttpsEnabled));
         try {
             handleStreamLoadProperties(httpPut);
         } catch (OptionRequiredException e) {
             throw new RuntimeException("stream load handle properties failed", e);
         }
-        PipedInputStream pipedInputStream = new PipedInputStream(pipeSize);
-        try {
-            output = new PipedOutputStream(pipedInputStream);
-        } catch (IOException e) {
-            throw new RuntimeException("stream load create output failed", e);
-        }
-        HttpEntity entity = new InputStreamEntity(pipedInputStream);
+        StreamLoadPipe body = new StreamLoadPipe(pipeSize, requestTimeoutMs);
+        HttpEntity entity = new InputStreamEntity(body);
         if (isGzipCompressionEnabled) {
             entity = new GzipCompressingEntity(entity);
         }
         httpPut.setEntity(entity);
-        Thread currentThread = Thread.currentThread();
 
         logger.info("table {}.{} stream load started for {} on host {}:{}", database, table,
                 currentLabel != null ? currentLabel : "group commit", host, port);
-        return getExecutors().submit(() -> {
-            StreamLoadResponse streamLoadResponse = null;
+        Future<StreamLoadResponse> result = getExecutors().submit(() -> {
             try (CloseableHttpResponse response = client.execute(httpPut)) {
-                // stream load http request finished unexpectedly
                 if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
                     throw new StreamLoadException(
                             "stream load failed, status: " + response.getStatusLine().getStatusCode()
@@ -430,79 +451,116 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
                 }
                 String entityStr = EntityUtils.toString(response.getEntity());
                 logger.info("stream load response: " + entityStr);
-                streamLoadResponse = MAPPER.readValue(entityStr, StreamLoadResponse.class);
-                if (streamLoadResponse == null
-                        || streamLoadResponse.getLabel() == null
-                        || streamLoadResponse.getMessage() == null) {
-                    throw new StreamLoadException("stream load failed, response error : " + entityStr);
-                } else if (!streamLoadResponse.isSuccess()) {
-                    throw new StreamLoadException(
-                            "stream load failed, txnId: " + streamLoadResponse.getTxnId()
-                                    + ", status: " + streamLoadResponse.getStatus()
-                                    + ", msg: " + streamLoadResponse.getMessage());
-                }
-            } catch (Exception e) {
-                logger.error("stream load exception", e);
-                unexpectedException = e;
-                currentThread.interrupt();
-                throw e;
+                return MAPPER.readValue(entityStr, StreamLoadResponse.class);
+            } finally {
+                // Wake a blocked producer even if the HTTP server never read the entity.
+                // Only this attempt's Future carries its error. Never interrupt the Spark task.
+                body.close();
             }
-            return streamLoadResponse;
         });
+        return new PendingBatch(httpPut, body, result);
+    }
+
+    private StreamLoadResponse awaitResponse() throws Exception {
+        StreamLoadResponse response;
+        try {
+            response = pending.result.get(requestTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            throw new IOException("Stream load request failed for " + currentLabel, e.getCause());
+        } catch (TimeoutException e) {
+            throw new IOException("Timed out waiting for stream load response for " + currentLabel, e);
+        }
+        if (response == null || response.getLabel() == null || response.getStatus() == null) {
+            throw new IOException("Invalid stream load response for " + currentLabel);
+        }
+        if (unconfirmedUpload && response.isFinishedDuplicate(currentLabel)) {
+            return response;
+        }
+        if (!response.isSuccess()) {
+            throw new StreamLoadException("stream load failed, txnId: " + response.getTxnId()
+                    + ", label: " + response.getLabel() + ", status: " + response.getStatus()
+                    + ", msg: " + response.getMessage());
+        }
+        if (!pending.body.reachedEof() || response.getMessage() == null
+                || (isTwoPhaseCommitEnabled && response.getTxnId() <= 0)) {
+            throw new IOException("Incomplete stream load response for " + currentLabel);
+        }
+        return response;
+    }
+
+    private void checkWritable() throws IOException, InterruptedException {
+        if (terminalFailure != null) {
+            throw terminalFailure;
+        }
+        if (closed) {
+            throw new IOException("Stream load writer is closed");
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Stream load task interrupted");
+        }
     }
 
     @Override
-    public void abortBatch() {
+    public void abortBatch() throws IOException {
         finishPendingBatch();
+        if (terminalFailure != null) {
+            throw terminalFailure;
+        }
     }
 
-    /**
-     * Terminate the stream load request of the current batch and release its pipe.
-     * It must be called before a new batch is started: the worker executor is single threaded,
-     * so a request left behind would block all following requests forever.
-     */
-    private void finishPendingBatch() {
-        PipedOutputStream pendingOutput = output;
-        Future<StreamLoadResponse> pendingFuture = requestFuture;
-        output = null;
-        requestFuture = null;
-        createNewBatch = true;
-        isFirstRecordOfBatch = true;
-        if (pendingFuture != null && !pendingFuture.isDone()) {
-            // cancel first, so that closing the pipe cannot make Doris commit a partial batch
-            pendingFuture.cancel(true);
-            try {
-                pendingFuture.get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            } catch (CancellationException e) {
-                // expected: the request was just cancelled above
-            } catch (Exception e) {
-                logger.warn("stream load request did not terminate before the next batch", e);
-            }
-            // the worker interrupts the task thread on failure, do not leak the flag into a retry
-            Thread.interrupted();
-        }
-        if (pendingOutput != null) {
-            try {
-                pendingOutput.close();
-            } catch (IOException e) {
-                logger.warn("failed to close stream load pipe", e);
-            }
-        }
+    private void finishPendingBatch() throws IOException {
+        PendingBatch batch = pending;
+        pending = null;
+        resetBatchCount();
         recordBuffer.clear();
-        unexpectedException = null;
+        if (batch == null || batch.result.isDone()) {
+            return;
+        }
+
+        // Future.cancel(true) marks the Future done before the callable exits. Abort the
+        // transport first, then wait for actual worker termination, including the not-yet-started case.
+        try {
+            batch.request.abort();
+        } catch (RuntimeException e) {
+            terminalFailure = new IOException("Failed to abort stream load " + currentLabel, e);
+            throw terminalFailure;
+        } finally {
+            batch.body.close();
+            executor.shutdownNow();
+        }
+        try {
+            if (!executor.awaitTermination(Math.min(requestTimeoutMs, ABORT_TIMEOUT_MS), TimeUnit.MILLISECONDS)) {
+                terminalFailure = new IOException("Stream load worker did not terminate for " + currentLabel);
+                throw terminalFailure;
+            }
+            executor = null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            terminalFailure = new IOException("Interrupted while aborting stream load " + currentLabel, e);
+            throw terminalFailure;
+        }
     }
 
     @Override
     public void close() throws IOException {
-        finishPendingBatch();
-        frontend.close();
-        if (backendHttpClient != null) {
-            backendHttpClient.close();
+        if (closed) {
+            return;
         }
-        if (executor != null && !executor.isShutdown()) {
-            executor.shutdown();
+        closed = true;
+        try {
+            finishPendingBatch();
+        } finally {
+            if (executor != null) {
+                executor.shutdownNow();
+            }
+            if (backendHttpClient != null) {
+                backendHttpClient.close();
+            }
+            frontend.close();
         }
-        executor = null;
     }
 
     private List<Backend> getBackends() throws Exception {
@@ -520,13 +578,10 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     protected abstract R copy(R row);
 
-    // single threaded on purpose: finishPendingBatch() guarantees that at most one stream load
-    // request is in flight, so a new request can never be queued behind a stuck one
     private synchronized ExecutorService getExecutors() {
         if (executor == null) {
             executor = Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable);
-                thread.setName("stream-load-worker-" + new AtomicInteger().getAndIncrement());
+                Thread thread = new Thread(runnable, "stream-load-worker-" + WORKER_ID.getAndIncrement());
                 thread.setDaemon(true);
                 return thread;
             });
@@ -536,14 +591,25 @@ public abstract class AbstractStreamLoadProcessor<R> extends DorisWriter<R> impl
 
     private void writeTo(byte[] bytes) throws Exception {
         try {
-            output.write(bytes);
-        } catch (Exception e) {
-            if (unexpectedException != null) {
-                throw unexpectedException;
-            } else {
-                throw e;
+            if (!pending.body.write(bytes)) {
+                // An early response can also be a confirmed duplicate on a replay.
+                awaitResponse();
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
         }
     }
 
+    private static final class PendingBatch {
+        final HttpPut request;
+        final StreamLoadPipe body;
+        final Future<StreamLoadResponse> result;
+
+        PendingBatch(HttpPut request, StreamLoadPipe body, Future<StreamLoadResponse> result) {
+            this.request = request;
+            this.body = body;
+            this.result = result;
+        }
+    }
 }

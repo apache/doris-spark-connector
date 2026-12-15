@@ -28,7 +28,6 @@ import org.apache.spark.sql.types.StructType
 import java.time.Duration
 import java.util.concurrent.locks.LockSupport
 import scala.collection.mutable
-import scala.util.{Failure, Success}
 
 class DorisDataWriter(config: DorisConfig, schema: StructType, partitionId: Int, taskId: Long, epochId: Long = -1) extends DataWriter[InternalRow] with Logging {
 
@@ -51,10 +50,29 @@ class DorisDataWriter(config: DorisConfig, schema: StructType, partitionId: Int,
 
   private lazy val recordBuffer = mutable.Buffer[InternalRow]()
 
-  override def write(record: InternalRow): Unit = loadBatchWithRetries(record)
+  override def write(record: InternalRow): Unit = {
+    withBatchRetries {
+      if (writer.endOfBatch()) {
+        val txnId = Option(writer.stop())
+        if (twoPhaseCommitEnabled) {
+          committedMessages += txnId.getOrElse(throw new Exception("Failed to end batch write"))
+        }
+        if (retries > 0) recordBuffer.clear()
+        writer.resetBatchCount()
+        LockSupport.parkNanos(Duration.ofMillis(batchIntervalMs.toLong).toNanos)
+      }
+      writer.load(record)
+    }
+    // Spark can reuse the same InternalRow for subsequent records.
+    if (retries > 0) recordBuffer += record.copy()
+  }
 
   override def commit(): WriterCommitMessage = {
-    val txnId = Option(writer.stop())
+    // The last stream load batch needs the same replay and label handling as full batches.
+    val txnId = Option(writer match {
+      case _: StreamLoadProcessor => withBatchRetries(writer.stop())
+      case _ => writer.stop()
+    })
     if (twoPhaseCommitEnabled) {
       if (txnId.isDefined) {
         committedMessages += txnId.get
@@ -66,10 +84,11 @@ class DorisDataWriter(config: DorisConfig, schema: StructType, partitionId: Int,
   }
 
   override def abort(): Unit = {
-    if (committedMessages.nonEmpty) {
+    try {
+      close()
+    } finally {
       committedMessages.foreach(msg => committer.abort(msg))
     }
-    close()
   }
 
   override def close(): Unit = {
@@ -79,45 +98,16 @@ class DorisDataWriter(config: DorisConfig, schema: StructType, partitionId: Int,
   }
 
   @throws[Exception]
-  private def loadBatchWithRetries(record: InternalRow): Unit = {
+  private def withBatchRetries[T](action: => T): T = {
     var isRetrying = false
-    Retry.exec[Unit, Exception](retries, Duration.ofMillis(retryIntervalMs.toLong), log) {
-      if (isRetrying) {
-        // retrying, reload data from buffer
-        while (writer.getBatchCount < recordBuffer.size){
-          val idx = writer.getBatchCount
-          writer.load(recordBuffer(idx))
-        }
-        isRetrying = false
-      }
-      if (writer.endOfBatch()) {
-        // end of batch, stop batch write
-        val txnId = Option(writer.stop())
-        if (twoPhaseCommitEnabled) {
-          if (txnId.isDefined) {
-            committedMessages += txnId.get
-          } else {
-            throw new Exception("Failed to end batch write")
-          }
-        }
-        // clear buffer if retry is enabled
-        if (retries > 0) {
-          recordBuffer.clear()
-        }
-        writer.resetBatchCount()
-        LockSupport.parkNanos(Duration.ofMillis(batchIntervalMs.toLong).toNanos)
-      }
-      writer.load(record)
+    Retry.exec[T, Exception](retries, Duration.ofMillis(retryIntervalMs.toLong), log) {
+      if (isRetrying) recordBuffer.foreach(writer.load)
+      action
     } {
-      // batch write failed, terminate the in-flight batch before retrying,
-      // otherwise the retry would start a second stream load while the first one is still running
-      isRetrying = true
       writer.abortBatch()
       writer.resetBatchCount()
-    } match {
-      case Success(_) => if (retries > 0) recordBuffer += record
-      case Failure(exception) => throw new Exception(exception)
-    }
+      isRetrying = true
+    }.get
   }
 
 }

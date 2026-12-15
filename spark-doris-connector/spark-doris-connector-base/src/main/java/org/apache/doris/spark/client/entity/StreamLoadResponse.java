@@ -120,6 +120,11 @@ public class StreamLoadResponse {
         return DORIS_SUCCESS_STATUS.contains(getStatus());
     }
 
+    public boolean isFinishedDuplicate(String expectedLabel) {
+        return expectedLabel != null && expectedLabel.equals(Label)
+                && "Label Already Exists".equals(Status) && "FINISHED".equals(ExistingJobStatus);
+    }
+
     public boolean isCopyIntoSuccess(){
         return this.msg.equals("success");
     }

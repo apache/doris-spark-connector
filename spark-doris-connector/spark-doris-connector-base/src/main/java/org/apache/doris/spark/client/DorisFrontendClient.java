@@ -334,6 +334,21 @@ public class DorisFrontendClient implements Serializable {
     }
 
 
+    public String getLoadState(String database, String label) throws Exception {
+        int timeoutMs = config.getValue(DorisOptions.DORIS_SINK_REQUEST_TIMEOUT_MS);
+        return requestFrontends((frontend, client) -> {
+            String url = URLs.loadState(frontend.getHost(), frontend.getHttpPort(), database, label, isHttpsEnabled);
+            HttpGet request = new HttpGet(url);
+            HttpUtils.setAuth(request, username, password);
+            request.setConfig(HttpUtils.streamLoadRequestConfig(timeoutMs));
+            try (CloseableHttpResponse response = client.execute(request)) {
+                return extractDataFromResponse(response, url).asText();
+            } catch (IOException e) {
+                throw new RuntimeException("get load state failed for label " + label, e);
+            }
+        });
+    }
+
     private JsonNode extractDataFromResponse(HttpResponse response, String url) throws IOException {
         if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
             throw new RuntimeException("request fe with url: [" + url + "] failed with http code: "

@@ -42,6 +42,7 @@ import java.util.List;
 public class StreamLoadProcessor extends AbstractStreamLoadProcessor<InternalRow> {
 
     private StructType schema;
+    private long lastLabelTimestamp;
 
     public StreamLoadProcessor(DorisConfig config) throws Exception {
         super(config);
@@ -110,7 +111,9 @@ public class StreamLoadProcessor extends AbstractStreamLoadProcessor<InternalRow
         long taskAttemptId = taskContext.taskAttemptId();
         int partitionId = taskContext.partitionId();
         String prefix = config.getValue(DorisOptions.DORIS_SINK_LABEL_PREFIX);
-        return String.format("%s-%d-%d-%d-%d", prefix, stageId, taskAttemptId, partitionId, System.currentTimeMillis());
+        // Consecutive logical batches can start in the same millisecond.
+        lastLabelTimestamp = Math.max(System.currentTimeMillis(), lastLabelTimestamp + 1);
+        return String.format("%s-%d-%d-%d-%d", prefix, stageId, taskAttemptId, partitionId, lastLabelTimestamp);
     }
 
     public void setSchema(StructType schema) {

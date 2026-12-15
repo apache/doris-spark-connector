@@ -36,6 +36,13 @@ import scala.util.{Failure, Success, Try}
 object HttpUtils {
 
   private val CONNECT_TIMEOUT_MS = 60 * 1000
+  private val defaultRequestConfig = RequestConfig.custom()
+    .setConnectTimeout(CONNECT_TIMEOUT_MS)
+    .setConnectionRequestTimeout(CONNECT_TIMEOUT_MS)
+    .build()
+
+  def streamLoadRequestConfig(timeoutMs: Int): RequestConfig =
+    RequestConfig.copy(defaultRequestConfig).setSocketTimeout(timeoutMs).build()
 
   def getHttpClient(config: DorisConfig): CloseableHttpClient = {
 
@@ -48,10 +55,7 @@ object HttpUtils {
     }
     val builder = HttpClients.custom()
       .setDefaultConnectionConfig(connectionConfig)
-      .setDefaultRequestConfig(RequestConfig.custom()
-        .setConnectTimeout(CONNECT_TIMEOUT_MS)
-        .setConnectionRequestTimeout(CONNECT_TIMEOUT_MS)
-        .build())
+      .setDefaultRequestConfig(defaultRequestConfig)
       .setRequestExecutor(new HttpRequestExecutor(60000))
       .setRedirectStrategy(new DefaultRedirectStrategy {
         override def isRedirectable(method: String): Boolean = true

@@ -17,6 +17,8 @@
 
 package org.apache.doris.spark.util
 
+import java.net.URLEncoder
+
 object URLs {
 
   private val HTTP_SCHEMA = "http"
@@ -46,6 +48,9 @@ object URLs {
 
   def streamLoad(host: String, port: Int, database: String, table: String, enableHttps: Boolean): String =
     streamLoad(s"${assemblePath(host, port)}", database, table, enableHttps)
+
+  def loadState(host: String, port: Int, database: String, label: String, enableHttps: Boolean): String =
+    s"${schema(enableHttps)}://${assemblePath(host, port)}/api/$database/get_load_state?label=${URLEncoder.encode(label, "UTF-8")}"
 
   def streamLoad2PC(feNode: String, database: String, enableHttps: Boolean = false) =
     s"${schema(enableHttps)}://$feNode/api/$database/_stream_load_2pc"

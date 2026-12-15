@@ -133,6 +133,17 @@ dorisSparkDF = spark.read.format("doris")
 dorisSparkDF.show(5)
 ```
 
+## Stream Load timeouts and retries
+
+`doris.sink.request.timeout.ms` (default `300000`, must be positive) limits each wait for
+buffer space, a socket read, or the final Stream Load response. It is not a deadline for the entire batch.
+
+When `doris.sink.max-retries` is positive, the writer reuses the same label for retries of a batch.
+If a response is lost after upload, the writer checks the label with the FE before replaying.
+Group Commit has no per-batch client label, so an unknown outcome fails the writer instead of
+automatically replaying the data. Two-phase commit still requires a transaction ID.
+These retry guarantees apply within a writer, not across new Spark task attempts.
+
 ## type convertion for writing to doris using arrow
 |doris|spark|
 |---|---|

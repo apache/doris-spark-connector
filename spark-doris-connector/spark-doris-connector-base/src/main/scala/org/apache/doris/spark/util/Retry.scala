@@ -35,14 +35,21 @@ object Retry {
     result match {
       case Success(result) =>
         Success(result)
-      case Failure(exception: T) if retryTimes > 0 =>
+      case Failure(exception: T) if retryTimes > 0 && !Thread.currentThread().isInterrupted =>
         // use the (String, Throwable) overload so that slf4j prints the full stack trace,
         // including the cause chain (e.g. JsonMappingException -> NullPointerException)
         logger.warn(s"Execution failed caused by: ${exception.getMessage}", exception)
-        logger.warn(s"$retryTimes times retry remaining, the next attempt will be in ${interval.toMillis} ms")
-        LockSupport.parkNanos(interval.toNanos)
-        h
-        exec(retryTimes - 1, interval, logger)(f)(h)
+        // Release the failed request before backoff. A failed abort makes replay unsafe.
+        Try(h) match {
+          case Failure(abortFailure) =>
+            if (abortFailure ne exception) abortFailure.addSuppressed(exception)
+            Failure(abortFailure)
+          case Success(_) =>
+            logger.warn(s"$retryTimes times retry remaining, the next attempt will be in ${interval.toMillis} ms")
+            LockSupport.parkNanos(interval.toNanos)
+            if (Thread.currentThread().isInterrupted) Failure(exception)
+            else exec(retryTimes - 1, interval, logger)(f)(h)
+        }
       case Failure(exception) => Failure(exception)
     }
   }

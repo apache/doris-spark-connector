@@ -20,9 +20,9 @@ package org.apache.doris.spark.writer
 import org.apache.doris.spark.client.write.{CopyIntoProcessor, DorisCommitter, StreamLoadProcessor}
 import org.apache.doris.spark.config.{DorisConfig, DorisOptions}
 import org.apache.doris.spark.load.CommitMessage
-import org.apache.doris.spark.sql.Utils
 import org.apache.doris.spark.txn.TransactionHandler
 import org.apache.doris.spark.txn.listener.DorisTransactionListener
+import org.apache.doris.spark.util.Retry
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
@@ -87,21 +87,29 @@ class DorisWriter(config: DorisConfig,
     val schema = resultDataFrame.schema
 
     resultRdd.foreachPartition(iterator => {
-      while (iterator.hasNext) {
-        val batchIterator = new BatchIterator(iterator, batchSize, maxRetryTimes > 0)
-        val retry = Utils.retry[Option[CommitMessage], Exception](maxRetryTimes, Duration.ofMillis(retryIntervalMs.toLong), logger) _
-        retry(loadFunc(batchIterator, schema))(batchIterator.reset()) match {
-          case Success(msg) =>
-            if (enable2PC) handleLoadSuccess(msg, txnAcc)
-            batchIterator.close()
-          case Failure(e) =>
-            if (enable2PC) handleLoadFailure(txnAcc)
-            batchIterator.close()
-            throw e
+      try {
+        while (iterator.hasNext) {
+          val batchIterator = new BatchIterator(iterator, batchSize, maxRetryTimes > 0)
+          Retry.exec[Option[CommitMessage], Exception](maxRetryTimes, Duration.ofMillis(retryIntervalMs.toLong), logger) {
+            loadFunc(batchIterator, schema)
+          } {
+            writer.abortBatch()
+            writer.resetBatchCount()
+            batchIterator.reset()
+          } match {
+            case Success(msg) =>
+              if (enable2PC) handleLoadSuccess(msg, txnAcc)
+              batchIterator.close()
+            case Failure(e) =>
+              if (enable2PC) handleLoadFailure(txnAcc)
+              batchIterator.close()
+              throw e
+          }
+          LockSupport.parkNanos(Duration.ofMillis(batchIntervalMs).toNanos)
         }
-        LockSupport.parkNanos(Duration.ofMillis(batchIntervalMs).toNanos)
+      } finally {
+        writer.close()
       }
-
     })
 
   }
