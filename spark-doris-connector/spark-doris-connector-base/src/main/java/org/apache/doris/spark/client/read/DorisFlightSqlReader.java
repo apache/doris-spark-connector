@@ -226,7 +226,19 @@ public class DorisFlightSqlReader extends DorisReader {
                 : String.format("TABLET(%s)", StringUtils.join(partition.getTablets(), ","));
         String predicates = partition.getFilters().length == 0 ? "" : " WHERE " + String.join(" AND ", partition.getFilters());
         String limit = partition.getLimit() > 0 ? " LIMIT " + partition.getLimit() : "";
-        return generateQueryPrefix() + String.format("SELECT %s FROM %s %s%s%s", columns, fullTableName, tablets, predicates, limit);
+        return generateQueryPrefix() + String.format("SELECT %s%s FROM %s %s%s%s",
+                generateQueryHint(), columns, fullTableName, tablets, predicates, limit);
+    }
+
+    private String generateQueryHint() throws OptionRequiredException {
+        int queryTimeout = config.getValue(DorisOptions.DORIS_REQUEST_QUERY_TIMEOUT_S);
+        long execMemLimit = config.getValue(DorisOptions.DORIS_EXEC_MEM_LIMIT);
+        int batchSize = Math.min(config.getValue(DorisOptions.DORIS_BATCH_SIZE), DorisOptions.DORIS_BATCH_SIZE_MAX);
+        List<String> hints = new ArrayList<>();
+        hints.add("query_timeout=" + queryTimeout);
+        hints.add("exec_mem_limit=" + execMemLimit);
+        hints.add("batch_size=" + batchSize);
+        return String.format("/*+ SET_VAR(%s) */ ", String.join(", ", hints));
     }
 
     private String generateQueryPrefix() throws OptionRequiredException {
